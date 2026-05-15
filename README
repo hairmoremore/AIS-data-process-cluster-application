@@ -1,0 +1,826 @@
+
+```text
+D:\file\3临时任务\AIS_Anomaly_Detection\README.md
+```
+
+````markdown
+# AIS Vessel Trajectory Anomaly Detection
+
+## 1. 项目简介
+
+本项目面向 AIS 船舶轨迹数据，构建了一套基于船舶行为模式的轨迹异常检测实验框架。整体方法不依赖神经网络，而是采用规则约束、轨迹相似度、密度聚类、标准航行模式和可解释异常判别相结合的方式，实现船舶轨迹异常识别、异常类型说明和严重程度量化。
+
+项目主线包括：
+
+1. AIS 原始数据预处理；
+2. 基于虚拟门禁的 OD 航线大类划分；
+3. 基于 3TD-TSM 相似度与 DPC 的轨迹子类聚类；
+4. 基于 B 样条的标准航行模式构建；
+5. 基于标准模式偏离、航向偏差、速度偏差和 CAS 风险评分的异常检测；
+6. 半合成 Ground Truth 构建；
+7. Accuracy、Precision、Recall、F1-Score、AUC 等指标评价。
+
+---
+
+## 2. 项目目录结构
+
+```text
+AIS_Anomaly_Detection/
+│
+├── config.py
+├── run_pipeline.py
+├── README.md
+│
+├── data/
+│   ├── raw/
+│   │   └── aqresult_处理后.csv
+│   │
+│   ├── processed/
+│   │   └── preprocessed_result.csv
+│   │
+│   └── results/
+│       ├── od_trajectory_labels.csv
+│       ├── od_stats_all.csv
+│       ├── od_stats_cleaned.csv
+│       ├── virtual_gates.geojson
+│       ├── trajectory_cluster_labels.csv
+│       ├── ground_truth_synthetic.csv
+│       ├── synthetic_test_points.csv
+│       ├── pred_proposed.csv
+│       ├── table_evaluation_metrics_Proposed.csv
+│       ├── table_detection_rate_by_type_Proposed.csv
+│       └── classification_report_Proposed.csv
+│
+├── figures/
+│   ├── od_verification_top10.png
+│   ├── dg_*.png
+│   ├── cluster_*.png
+│   ├── threshold_distribution_*.png
+│   ├── situation_*.png
+│   ├── roc_curve_Proposed.png
+│   ├── confusion_matrix_Proposed.png
+│   └── detection_rate_by_type_Proposed.png
+│
+└── src/
+    ├── preprocessing.py
+    ├── od_extraction.py
+    ├── od_visualization.py
+    ├── trajectory_clustering.py
+    ├── standard_pattern.py
+    ├── anomaly_explanation.py
+    ├── anomaly_detection.py
+    ├── anomaly_injection.py
+    ├── experiment_groundtruth.py
+    └── evaluation.py
+````
+
+---
+
+## 3. 运行环境
+
+建议使用 Python 3.9 或以上版本。
+
+### 3.1 主要依赖库
+
+```bash
+pip install numpy pandas scipy scikit-learn matplotlib geopandas shapely
+```
+
+如果安装 `geopandas` 时出现依赖问题，建议使用 Conda：
+
+```bash
+conda install geopandas shapely pyproj fiona rtree
+```
+
+---
+
+## 4. 数据准备
+
+将原始 AIS 数据文件放入：
+
+```text
+data/raw/aqresult_处理后.csv
+```
+
+默认字段至少应包含：
+
+| 字段名             | 含义         |
+| --------------- | ---------- |
+| `mmsi`          | 船舶 MMSI 编号 |
+| `acq_time`      | AIS 时间戳    |
+| `longitude`     | 经度         |
+| `latitude`      | 纬度         |
+| `speed` 或 `sog` | 对地航速       |
+| `cog`           | 对地航向       |
+
+若原始字段为 `lon`、`lat`、`time`、`sog` 等，代码中已做部分兼容处理。
+
+---
+
+## 5. 配置文件
+
+项目所有路径和关键参数统一写在：
+
+```text
+config.py
+```
+
+其中最重要的路径配置为：
+
+```python
+PROJECT_ROOT = Path(r"D:/file/3临时任务/AIS_Anomaly_Detection")
+
+RAW_FILE = RAW_DIR / "aqresult_处理后.csv"
+PREPROCESSED_FILE = PROCESSED_DIR / "preprocessed_result.csv"
+
+OD_LABEL_FILE = RESULT_DIR / "od_trajectory_labels.csv"
+CLUSTER_LABEL_FILE = RESULT_DIR / "trajectory_cluster_labels.csv"
+
+GROUND_TRUTH_FILE = RESULT_DIR / "ground_truth_synthetic.csv"
+SYNTHETIC_POINTS_FILE = RESULT_DIR / "synthetic_test_points.csv"
+PRED_PROPOSED_FILE = RESULT_DIR / "pred_proposed.csv"
+```
+
+若项目移动到其他目录，只需要修改 `PROJECT_ROOT`。
+
+---
+
+## 6. 一键运行
+
+在项目根目录下运行：
+
+```bash
+cd D:\file\3临时任务\AIS_Anomaly_Detection
+python run_pipeline.py
+```
+
+完整实验流程为：
+
+```text
+原始 AIS 数据
+  ↓
+preprocessing.py
+  ↓
+od_extraction.py
+  ↓
+od_visualization.py
+  ↓
+trajectory_clustering.py
+  ↓
+anomaly_injection.py
+  ↓
+experiment_groundtruth.py
+  ↓
+evaluation.py
+```
+
+---
+
+## 7. 各模块说明
+
+### 7.1 `preprocessing.py`
+
+AIS 数据预处理模块。
+
+主要功能：
+
+1. 水域边界过滤；
+2. 低速锚泊点过滤；
+3. 基于邻点推算航速的飞点剔除；
+4. 基于时间间隔和空间间隔的轨迹切割；
+5. 碎片航段过滤；
+6. 球面运动学重采样。
+
+输入：
+
+```text
+data/raw/aqresult_处理后.csv
+```
+
+输出：
+
+```text
+data/processed/preprocessed_result.csv
+```
+
+单独运行：
+
+```bash
+python src/preprocessing.py
+```
+
+---
+
+### 7.2 `od_extraction.py`
+
+基于虚拟门禁的 OD 航线大类提取模块。
+
+主要功能：
+
+1. 构建研究区域边界虚拟门禁；
+2. 提取每条轨迹的起点和终点；
+3. 将端点匹配到最近虚拟门禁；
+4. 构建 OD 对；
+5. 过滤低频 OD 对。
+
+输入：
+
+```text
+data/processed/preprocessed_result.csv
+```
+
+输出：
+
+```text
+data/results/od_trajectory_labels.csv
+data/results/od_stats_all.csv
+data/results/od_stats_cleaned.csv
+data/results/virtual_gates.geojson
+```
+
+单独运行：
+
+```bash
+python src/od_extraction.py
+```
+
+---
+
+### 7.3 `od_visualization.py`
+
+OD 航线可视化检验模块。
+
+主要功能：
+
+1. 绘制 Top-K 主流 OD 航迹；
+2. 显示虚拟门禁；
+3. 检查 OD 划分是否符合水域交通流结构。
+
+输入：
+
+```text
+data/processed/preprocessed_result.csv
+data/results/od_trajectory_labels.csv
+data/results/virtual_gates.geojson
+```
+
+输出：
+
+```text
+figures/od_verification_top10.png
+```
+
+单独运行：
+
+```bash
+python src/od_visualization.py
+```
+
+---
+
+### 7.4 `trajectory_clustering.py`
+
+3TD-TSM + DPC 轨迹子类聚类模块。
+
+主要功能：
+
+1. 对每个 OD 航线内部轨迹进行等弧长归一化；
+2. 构造方向感知的 3TD-TSM 轨迹距离矩阵；
+3. 使用 DPC 密度峰值聚类识别子航道簇；
+4. 输出每条轨迹的子类簇标签；
+5. 绘制 DPC 决策图和聚类结果图。
+
+输入：
+
+```text
+data/processed/preprocessed_result.csv
+data/results/od_trajectory_labels.csv
+```
+
+输出：
+
+```text
+data/results/trajectory_cluster_labels.csv
+figures/dg_*.png
+figures/cluster_*.png
+```
+
+单独运行：
+
+```bash
+python src/trajectory_clustering.py
+```
+
+---
+
+### 7.5 `standard_pattern.py`
+
+B 样条标准航行模式构建模块。
+
+主要功能：
+
+1. 对指定 OD 航线和 DPC 子类簇提取参考轨迹；
+2. 对参考轨迹进行等弧长重采样；
+3. 使用 B 样条拟合标准航行模式；
+4. 计算标准模式切线方向；
+5. 提供基础逆行检测接口。
+
+输入：
+
+```text
+data/processed/preprocessed_result.csv
+data/results/trajectory_cluster_labels.csv
+```
+
+输出：
+
+```text
+data/results/detection_*.csv
+figures/wrongway_*.png
+```
+
+单独运行：
+
+```bash
+python src/standard_pattern.py
+```
+
+---
+
+### 7.6 `anomaly_explanation.py`
+
+异常解释增强模块。
+
+主要功能：
+
+1. 自适应航道阈值估计；
+2. 空间偏差、航向偏差、速度偏差、时间偏差提取；
+3. CAS 综合风险评分；
+4. 风险等级划分；
+5. 段级语义归因；
+6. 输出可解释异常说明。
+
+核心类包括：
+
+```python
+AdaptiveThresholdEstimator
+MultiDimFeatureExtractor
+SemanticAttributionEngine
+SituationPlotter
+```
+
+单独运行：
+
+```bash
+python src/anomaly_explanation.py
+```
+
+---
+
+### 7.7 `anomaly_detection.py`
+
+真实轨迹异常检测主控模块。
+
+主要功能：
+
+1. 自动选择最大 OD 航线和最大参考簇；
+2. 构建 B 样条标准模式；
+3. 对真实轨迹进行批量异常检测；
+4. 输出点级检测结果、段级解释结果和轨迹级汇总结果；
+5. 生成 `pred_proposed.csv`。
+
+输入：
+
+```text
+data/processed/preprocessed_result.csv
+data/results/trajectory_cluster_labels.csv
+```
+
+输出：
+
+```text
+data/results/anomaly_point_results_*.csv
+data/results/anomaly_segment_results_*.csv
+data/results/anomaly_trajectory_summary_*.csv
+data/results/pred_proposed.csv
+figures/threshold_distribution_*.png
+figures/situation_*.png
+```
+
+单独运行：
+
+```bash
+python src/anomaly_detection.py
+```
+
+注意：
+该模块主要用于真实轨迹检测展示，不直接用于半合成 Ground Truth 监督评价。
+
+---
+
+### 7.8 `anomaly_injection.py`
+
+半合成异常注入与 Ground Truth 构建模块。
+
+支持异常类型：
+
+| 类型              | 含义   |
+| --------------- | ---- |
+| `Normal`        | 正常轨迹 |
+| `Wrong-Way`     | 逆向航行 |
+| `Snake`         | 蛇形偏航 |
+| `Sharp-Turn`    | 急转弯  |
+| `Speed-Anomaly` | 速度异常 |
+
+输入：
+
+```text
+data/processed/preprocessed_result.csv
+data/results/trajectory_cluster_labels.csv
+```
+
+输出：
+
+```text
+data/results/ground_truth_synthetic.csv
+data/results/synthetic_test_points.csv
+```
+
+单独运行：
+
+```bash
+python src/anomaly_injection.py
+```
+
+---
+
+### 7.9 `experiment_groundtruth.py`
+
+半合成 Ground Truth 检测实验模块。
+
+主要功能：
+
+1. 读取 `synthetic_test_points.csv`；
+2. 读取 `ground_truth_synthetic.csv`；
+3. 使用真实正常轨迹构建标准航行模式；
+4. 对半合成轨迹逐条检测；
+5. 输出与 Ground Truth 对齐的 `pred_proposed.csv`。
+
+输入：
+
+```text
+data/results/synthetic_test_points.csv
+data/results/ground_truth_synthetic.csv
+data/processed/preprocessed_result.csv
+data/results/trajectory_cluster_labels.csv
+```
+
+输出：
+
+```text
+data/results/pred_proposed.csv
+data/results/synthetic_point_detection_results.csv
+data/results/synthetic_segment_detection_results.csv
+data/results/synthetic_trajectory_detection_summary.csv
+```
+
+单独运行：
+
+```bash
+python src/experiment_groundtruth.py
+```
+
+---
+
+### 7.10 `evaluation.py`
+
+实验评价模块。
+
+主要功能：
+
+1. 读取 Ground Truth 和预测结果；
+2. 计算 Accuracy、Precision、Recall、F1-Score、AUC；
+3. 计算虚警率和漏警率；
+4. 统计不同异常类型检测率；
+5. 绘制 ROC 曲线、混淆矩阵和异常类型检测率图；
+6. 支持多方法对比实验。
+
+输入：
+
+```text
+data/results/ground_truth_synthetic.csv
+data/results/pred_proposed.csv
+```
+
+输出：
+
+```text
+data/results/table_evaluation_metrics_Proposed.csv
+data/results/table_detection_rate_by_type_Proposed.csv
+data/results/classification_report_Proposed.csv
+figures/roc_curve_Proposed.png
+figures/confusion_matrix_Proposed.png
+figures/detection_rate_by_type_Proposed.png
+```
+
+单独运行：
+
+```bash
+python src/evaluation.py
+```
+
+---
+
+## 8. 推荐运行模式
+
+### 8.1 完整实验模式
+
+在 `config.py` 中设置：
+
+```python
+RUN_PREPROCESSING = True
+RUN_OD_EXTRACTION = True
+RUN_OD_VISUALIZATION = True
+RUN_CLUSTERING = True
+
+RUN_STANDARD_PATTERN = False
+RUN_ANOMALY_DETECTION = False
+
+RUN_ANOMALY_INJECTION = True
+RUN_GROUNDTRUTH_DETECTION = True
+RUN_EVALUATION = True
+
+GROUNDTRUTH_DETECTION_LIMIT = None
+```
+
+然后运行：
+
+```bash
+python run_pipeline.py
+```
+
+---
+
+### 8.2 调试模式
+
+如果只想测试半合成检测链条，可以设置：
+
+```python
+GROUNDTRUTH_DETECTION_LIMIT = 20
+```
+
+这样只检测前 20 条半合成轨迹，运行速度更快。
+
+---
+
+### 8.3 只运行前处理和聚类
+
+```python
+RUN_PREPROCESSING = True
+RUN_OD_EXTRACTION = True
+RUN_OD_VISUALIZATION = True
+RUN_CLUSTERING = True
+
+RUN_STANDARD_PATTERN = False
+RUN_ANOMALY_DETECTION = False
+RUN_ANOMALY_INJECTION = False
+RUN_GROUNDTRUTH_DETECTION = False
+RUN_EVALUATION = False
+```
+
+---
+
+### 8.4 只运行监督评价链条
+
+前提是已经存在：
+
+```text
+data/processed/preprocessed_result.csv
+data/results/trajectory_cluster_labels.csv
+```
+
+设置：
+
+```python
+RUN_PREPROCESSING = False
+RUN_OD_EXTRACTION = False
+RUN_OD_VISUALIZATION = False
+RUN_CLUSTERING = False
+
+RUN_STANDARD_PATTERN = False
+RUN_ANOMALY_DETECTION = False
+
+RUN_ANOMALY_INJECTION = True
+RUN_GROUNDTRUTH_DETECTION = True
+RUN_EVALUATION = True
+```
+
+---
+
+## 9. 输出结果说明
+
+### 9.1 数据表输出
+
+| 文件                                          | 含义                  |
+| ------------------------------------------- | ------------------- |
+| `preprocessed_result.csv`                   | 预处理后的等间隔 AIS 轨迹点    |
+| `od_trajectory_labels.csv`                  | 每条轨迹对应的 OD 航线标签     |
+| `od_stats_cleaned.csv`                      | 过滤低频 OD 后的主流 OD 统计  |
+| `trajectory_cluster_labels.csv`             | 每条轨迹对应的 DPC 子类簇标签   |
+| `ground_truth_synthetic.csv`                | 半合成 Ground Truth 标签 |
+| `synthetic_test_points.csv`                 | 半合成测试轨迹点            |
+| `pred_proposed.csv`                         | Proposed 方法预测结果     |
+| `table_evaluation_metrics_Proposed.csv`     | 总体评价指标              |
+| `table_detection_rate_by_type_Proposed.csv` | 各异常类型检测率            |
+| `classification_report_Proposed.csv`        | 分类报告                |
+
+---
+
+### 9.2 图片输出
+
+| 文件                                    | 含义              |
+| ------------------------------------- | --------------- |
+| `od_verification_top10.png`           | Top-10 OD 航线可视化 |
+| `dg_*.png`                            | DPC 决策图         |
+| `cluster_*.png`                       | 子类聚类结果图         |
+| `threshold_distribution_*.png`        | 自适应阈值分布图        |
+| `situation_*.png`                     | 异常态势与语义归因图      |
+| `roc_curve_Proposed.png`              | ROC 曲线          |
+| `confusion_matrix_Proposed.png`       | 混淆矩阵            |
+| `detection_rate_by_type_Proposed.png` | 异常类型检测率图        |
+
+---
+
+## 10. 论文方法对应关系
+
+| 论文章节            | 代码文件                                                      |
+| --------------- | --------------------------------------------------------- |
+| 数据预处理           | `src/preprocessing.py`                                    |
+| OD 航线划分         | `src/od_extraction.py`                                    |
+| OD 可视化检验        | `src/od_visualization.py`                                 |
+| 3TD-TSM 相似度计算   | `src/trajectory_clustering.py`                            |
+| DPC 子类聚类        | `src/trajectory_clustering.py`                            |
+| B 样条标准模式构建      | `src/standard_pattern.py`                                 |
+| 异常判别与说明         | `src/anomaly_detection.py` + `src/anomaly_explanation.py` |
+| Ground Truth 构建 | `src/anomaly_injection.py`                                |
+| 半合成实验检测         | `src/experiment_groundtruth.py`                           |
+| 实验评价            | `src/evaluation.py`                                       |
+
+---
+
+## 11. 常见问题
+
+### 11.1 找不到原始 AIS 文件
+
+报错示例：
+
+```text
+FileNotFoundError: 原始 AIS 文件不存在
+```
+
+检查文件是否存在：
+
+```text
+data/raw/aqresult_处理后.csv
+```
+
+如果文件名不同，需要在 `config.py` 中修改：
+
+```python
+RAW_FILE = RAW_DIR / "你的文件名.csv"
+```
+
+---
+
+### 11.2 `geopandas` 安装失败
+
+建议使用 Conda 安装：
+
+```bash
+conda install geopandas shapely pyproj fiona rtree
+```
+
+---
+
+### 11.3 `evaluation.py` 合并后为空
+
+通常原因是：
+
+```text
+ground_truth_synthetic.csv 的 traj_id
+和
+pred_proposed.csv 的 traj_id
+不一致
+```
+
+正确流程应为：
+
+```text
+anomaly_injection.py
+  ↓
+experiment_groundtruth.py
+  ↓
+evaluation.py
+```
+
+不要直接用真实轨迹检测生成的 `pred_proposed.csv` 去匹配半合成 Ground Truth。
+
+---
+
+### 11.4 聚类耗时过长
+
+`trajectory_clustering.py` 中 3TD 距离矩阵计算复杂度约为：
+
+```text
+O(M² × N)
+```
+
+其中：
+
+* `M` 为同一 OD 下轨迹数量；
+* `N` 为重采样节点数。
+
+可以临时降低：
+
+```python
+N_RESAMPLE = 50
+```
+
+或者在 `trajectory_clustering.py` 中减少 `top_k`。
+
+---
+
+### 11.5 半合成检测耗时过长
+
+可以在 `config.py` 中设置：
+
+```python
+GROUNDTRUTH_DETECTION_LIMIT = 20
+```
+
+正式实验再改为：
+
+```python
+GROUNDTRUTH_DETECTION_LIMIT = None
+```
+
+---
+
+## 12. 推荐实验流程
+
+正式论文实验建议按以下顺序执行：
+
+```bash
+python run_pipeline.py
+```
+
+如果分步运行，则建议：
+
+```bash
+python src/preprocessing.py
+python src/od_extraction.py
+python src/od_visualization.py
+python src/trajectory_clustering.py
+python src/anomaly_injection.py
+python src/experiment_groundtruth.py
+python src/evaluation.py
+```
+
+---
+
+## 13. 方法特点
+
+本项目方法具有以下特点：
+
+1. **不依赖深度学习模型**
+   使用轨迹几何、时空相似度、密度聚类和统计阈值完成异常检测。
+
+2. **具备方向感知能力**
+   3TD-TSM 距离融合空间、时间、速度和航向信息，有助于区分双向航道中的相反流向轨迹。
+
+3. **可解释性较强**
+   异常结果不仅给出正常 / 异常标签，还输出空间偏差、航向偏差、速度偏差、CAS 风险等级和语义归因说明。
+
+4. **支持监督式实验评价**
+   通过半合成 Ground Truth 构建，可以计算 Accuracy、Precision、Recall、F1-Score 和 AUC 等指标。
+
+---
+
+## 14. 当前版本说明
+
+当前版本主要用于论文实验和方法验证，重点服务于：
+
+* AIS 轨迹清洗；
+* 航线行为模式挖掘；
+* 船舶轨迹异常识别；
+* 异常解释性分析；
+* 半合成 Ground Truth 实验评价。
+
+后续可扩展方向包括：
+
+1. 增加 DBSCAN、LOF、Isolation Forest 等基线方法；
+2. 增加不同相似度方法对比，如 DTW、Hausdorff、Fréchet；
+3. 增加 KDE 控制限替代 `μ + kσ` 阈值；
+4. 增加参数敏感性分析；
+5. 增加消融实验。
+
